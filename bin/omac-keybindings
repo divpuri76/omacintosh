@@ -1,0 +1,139 @@
+#!/bin/bash
+# omac-keybindings — print your shortcuts, read live from your AeroSpace config.
+# Shown by ⌥ K (omac-keys) and by the optional Raycast command.
+
+HAS_RAYCAST=0
+[ -d /Applications/Raycast.app ] && HAS_RAYCAST=1
+
+CONFIG="$HOME/.config/aerospace/aerospace.toml"
+[ -f "$CONFIG" ] || { echo "No AeroSpace config found at $CONFIG"; exit 1; }
+
+awk '
+  function pretty_key(k,    n, parts, i, out, p) {
+    n = split(k, parts, "-")
+    out = ""
+    for (i = 1; i <= n; i++) {
+      p = parts[i]
+      if (p == "alt") p = "⌥"
+      else if (p == "ctrl") p = "⌃"
+      else if (p == "shift") p = "⇧"
+      else if (p == "cmd") p = "⌘"
+      else if (p == "enter") p = "Return"
+      else if (p == "space") p = "Space"
+      else if (p == "tab") p = "Tab"
+      else if (p == "minus") p = "−"
+      else if (p == "equal") p = "="
+      else if (p == "slash") p = "/"
+      else if (p == "semicolon") p = ";"
+      else if (length(p) == 1) p = toupper(p)
+      out = out (out == "" ? "" : " ") p
+    }
+    return out
+  }
+
+  # Pad to a visible width; symbols like ⌥ are 3 bytes in byte-based awk
+  function pad(s, width,    w, t, n) {
+    w = length(s)
+    if (length("⌥") > 1) {
+      t = s
+      n = gsub(/⌥|⌃|⇧|⌘|−|–|…/, "", t)
+      w -= n * 2
+    }
+    while (w < width) { s = s " "; w++ }
+    return s
+  }
+
+  function describe(c,    m, app) {
+    if (c ~ /omac-theme bg/) return "Next wallpaper"
+    if (c ~ /omac-menu/) return "Theme picker"
+    if (c ~ /omac-browser/) return "New window in default browser"
+    if (c ~ /omac-keys/) return "Show this cheat sheet"
+    if (c ~ /^exec-and-forget open -n?a /) {
+      app = c
+      sub(/^exec-and-forget open -n?a /, "", app)
+      gsub(/"/, "", app)
+      return "Open " app
+    }
+    if (c == "close") return "Close window"
+    if (c == "fullscreen") return "Toggle full screen"
+    if (c == "layout floating tiling") return "Float / tile window"
+    if (c == "layout tiles horizontal vertical") return "Switch split direction"
+    if (c ~ /^focus /) { sub(/^focus /, "", c); return "Focus " c }
+    if (c ~ /^move /) { sub(/^move /, "", c); return "Move window " c }
+    if (c ~ /^resize smart -/) return "Shrink window"
+    if (c ~ /^resize smart \+/) return "Grow window"
+    if (c == "workspace-back-and-forth") return "Previous workspace"
+    if (c == "reload-config") return "Reload AeroSpace config"
+    return c
+  }
+
+  # Section headings come from the "# --- Name ---" comments in the config
+  /^\[/ { in_main = ($0 == "[mode.main.binding]"); next }
+  !in_main { next }
+
+  /^# ---/ {
+    flush()
+    h = $0
+    sub(/^# --- */, "", h); sub(/ *---.*$/, "", h); sub(/ *\(.*$/, "", h)
+    printf "\n%s\n", toupper(h)
+    next
+  }
+
+  /^[a-z0-9-]+ *= *'\''/ {
+    key = $0; sub(/ *=.*/, "", key)
+    cmd = $0; sub(/^[^=]*= *'\''/, "", cmd); sub(/'\''.*$/, "", cmd)
+
+    # Collapse numbered workspace keys into one line each
+    if (cmd ~ /^workspace [0-9]+$/ || cmd ~ /^move-node-to-workspace [0-9]+$/) {
+      num = cmd; sub(/.* /, "", num)
+      mods = key; sub(/-[0-9]+$/, "", mods)
+      kind = (cmd ~ /^move-node/) ? "send" : "go"
+      if (!(kind in first)) { first[kind] = num; mod[kind] = mods; order[++norder] = kind }
+      last[kind] = num
+      next
+    }
+
+    # Collapse focus / move / resize into one line each
+    if (cmd ~ /^(focus|move) (left|down|up|right)$/ || cmd ~ /^resize smart /) {
+      split(cmd, w, " ")
+      kind = (w[1] == "resize") ? "resize" : w[1]
+      letter = key; sub(/.*-/, "", letter)
+      mods = key; sub(/-[^-]+$/, "", mods)
+      if (letter == "minus") letter = "−"; else if (letter == "equal") letter = "="; else letter = toupper(letter)
+      if (!(kind in first)) { first[kind] = letter; mod[kind] = mods; order[++norder] = kind }
+      else first[kind] = first[kind] (kind == "resize" ? " / " : " ") letter
+      next
+    }
+
+    flush()
+    printf "  %s %s\n", pad(pretty_key(key), 16), describe(cmd)
+  }
+
+  function flush(    i, k, label) {
+    for (i = 1; i <= norder; i++) {
+      k = order[i]
+      if (k == "go" || k == "send") {
+        label = (k == "go") ? "Go to workspace" : "Send window to workspace"
+        printf "  %s %s %s–%s\n", pad(pretty_key(mod[k]) " " first[k] "–" last[k], 16), label, first[k], last[k]
+      } else if (k == "focus") {
+        printf "  %s %s\n", pad(pretty_key(mod[k]) " " first[k], 16), "Focus left / down / up / right"
+      } else if (k == "move") {
+        printf "  %s %s\n", pad(pretty_key(mod[k]) " " first[k], 16), "Move window left / down / up / right"
+      } else if (k == "resize") {
+        printf "  %s %s\n", pad(pretty_key(mod[k]) " " first[k], 16), "Shrink / grow window"
+      }
+      delete first[k]
+    }
+    norder = 0
+  }
+
+  END {
+    flush()
+    print ""
+    if (has_raycast) {
+      print "RAYCAST (optional)"
+      printf "  %s %s\n", pad("Omacintosh Theme", 16), "Theme picker (search in Raycast)"
+      printf "  %s %s\n", pad("Omacintosh Next…", 16), "Next wallpaper (search in Raycast)"
+    }
+  }
+' has_raycast="$HAS_RAYCAST" "$CONFIG"
