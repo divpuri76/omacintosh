@@ -1,0 +1,116 @@
+config-version = 2
+persistent-workspaces = ["1", "2", "3", "4", "5"]
+
+# Macarchy — Omarchy-style tiling for macOS (AeroSpace)
+# Location: ~/.config/aerospace/aerospace.toml
+#
+# Option (⌥) plays the role of Omarchy's Super key. Workspaces use Ctrl instead,
+# so ⌥2 (€) and ⌥3 (#) still type on UK and other non-US keyboards.
+# ⌥ + arrow keys are left alone, so word-jumping in text still works.
+# Press ⌥ K for a cheat sheet of everything below.
+
+start-at-login = true
+
+# Refresh the bar once AeroSpace is up (SketchyBar may have started first)
+after-startup-command = ['exec-and-forget sketchybar --reload']
+
+# On every workspace change: tell SketchyBar, and ask Ghostty to pick up a new theme
+exec-on-workspace-change = ['/bin/bash', '-c',
+  'sketchybar --trigger aerospace_workspace_change FOCUSED_WORKSPACE=$AEROSPACE_FOCUSED_WORKSPACE; pkill -USR2 -x ghostty'
+]
+
+default-root-container-layout = 'tiles'
+default-root-container-orientation = 'auto'
+enable-normalization-flatten-containers = true
+enable-normalization-opposite-orientation-for-nested-containers = true
+
+# Mouse follows focus when switching monitors
+on-focused-monitor-changed = ['move-mouse monitor-lazy-center']
+
+[key-mapping]
+preset = 'qwerty'
+
+# Omarchy-ish gaps. If windows sit too low or overlap the bar, change outer.top.
+[gaps]
+inner.horizontal = 10
+inner.vertical   = 10
+outer.left       = 10
+outer.right      = 10
+outer.bottom     = 10
+outer.top        = 8
+
+[mode.main.binding]
+# --- Apps (Omarchy: Super+Return / Super+Shift+Return) ---
+alt-enter       = 'exec-and-forget open -na Ghostty'
+alt-shift-enter = 'exec-and-forget ~/.local/bin/macarchy-browser'
+alt-k           = 'exec-and-forget ~/.local/bin/macarchy-keys'
+
+# --- Windows (Omarchy: Super+W / Super+F / Super+T) ---
+alt-w     = 'close'
+alt-f     = 'fullscreen'
+alt-t     = 'layout floating tiling'
+alt-slash = 'layout tiles horizontal vertical'
+
+# --- Focus and move (H J U L, so ⌥ K stays free for the cheat sheet) ---
+alt-h = 'focus left'
+alt-j = 'focus down'
+alt-u = 'focus up'
+alt-l = 'focus right'
+alt-shift-h = 'move left'
+alt-shift-j = 'move down'
+alt-shift-u = 'move up'
+alt-shift-l = 'move right'
+
+# --- Resize ---
+alt-minus = 'resize smart -50'
+alt-equal = 'resize smart +50'
+
+# --- Workspaces 1–5 ---
+# Turn off macOS's own Ctrl+number shortcuts in System Settings > Keyboard >
+# Keyboard Shortcuts > Mission Control ("Switch to Desktop 1, 2, 3…").
+ctrl-1 = 'workspace 1'
+ctrl-2 = 'workspace 2'
+ctrl-3 = 'workspace 3'
+ctrl-4 = 'workspace 4'
+ctrl-5 = 'workspace 5'
+ctrl-shift-1 = 'move-node-to-workspace --focus-follows-window 1'
+ctrl-shift-2 = 'move-node-to-workspace --focus-follows-window 2'
+ctrl-shift-3 = 'move-node-to-workspace --focus-follows-window 3'
+ctrl-shift-4 = 'move-node-to-workspace --focus-follows-window 4'
+ctrl-shift-5 = 'move-node-to-workspace --focus-follows-window 5'
+
+alt-tab = 'workspace-back-and-forth'
+
+# --- Themes (Omarchy: Super+Ctrl+Shift+Space / Super+Ctrl+Space) ---
+alt-shift-t    = 'exec-and-forget ~/.local/bin/macarchy-menu'
+alt-ctrl-space = 'exec-and-forget ~/.local/bin/macarchy-theme bg'
+
+# --- Housekeeping ---
+alt-shift-c = 'reload-config'
+
+# Keep system windows and Macarchy's own pop-ups floating
+[[on-window-detected]]
+if.app-id = 'com.apple.systempreferences'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.raycast.macos'
+run = 'layout floating'
+
+[[on-window-detected]]
+if.app-id = 'com.mitchellh.ghostty'
+if.window-title-regex-substring = 'Macarchy (Keybindings|Themes)'
+run = 'layout floating'
+
+# --- Your own app rules go here. Examples: ---
+# Send an app to a workspace whenever it opens:
+#   [[on-window-detected]]
+#   if.app-name-regex-substring = 'Mail'
+#   run = 'move-node-to-workspace 1'
+#
+# Keep an app floating:
+#   [[on-window-detected]]
+#   if.app-name-regex-substring = 'Calculator'
+#   run = 'layout floating'
+#
+# Find an app's exact name with:  aerospace list-apps

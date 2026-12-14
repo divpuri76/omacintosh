@@ -1,0 +1,12 @@
+#!/bin/bash
+# macarchy-menu — the theme picker in a floating Ghostty window (⌥ ⇧ T).
+# Works with any launcher (or none): pick a theme and the window closes.
+
+open -na Ghostty --args \
+  --title="Macarchy Themes" \
+  --font-size=16 \
+  --window-width=48 \
+  --window-height=30 \
+  --window-padding-x=20 \
+  --window-padding-y=16 \
+  -e /bin/bash -c '"$HOME/.local/bin/macarchy-theme"; sleep 1'

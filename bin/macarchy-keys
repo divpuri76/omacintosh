@@ -1,0 +1,14 @@
+#!/bin/bash
+# macarchy-keys — show your keybindings in a floating Ghostty window (⌥ K).
+# Any key closes it. Set MACARCHY_CHEATSHEET_FONT_SIZE to change the text size.
+
+FONT_SIZE="${MACARCHY_CHEATSHEET_FONT_SIZE:-20}"
+
+open -na Ghostty --args \
+  --title="Macarchy Keybindings" \
+  --font-size="$FONT_SIZE" \
+  --window-width=64 \
+  --window-height=34 \
+  --window-padding-x=24 \
+  --window-padding-y=20 \
+  -e /bin/bash -c '"$HOME/.local/bin/macarchy-keybindings"; printf "\n  Press any key to close"; read -rsn1'

@@ -1,0 +1,51 @@
+#!/bin/bash
+# macarchy-update — update Macarchy and Omarchy's themes.
+#
+#   macarchy-update          pull the latest Macarchy, refresh commands and themes
+#   macarchy-update --check  just say whether there is anything new
+#
+# Your configs in ~/.config are never overwritten; you're told if the defaults
+# changed. Nothing runs in the background: updates happen only when you run this.
+set -euo pipefail
+
+STATE="$HOME/.local/state/macarchy"
+REPO=$(cat "$STATE/repo-path" 2>/dev/null || true)
+
+if [[ -z $REPO || ! -d $REPO/.git ]]; then
+  echo "Can't find your Macarchy folder. Run ./install.sh from it once, then try again." >&2
+  exit 1
+fi
+cd "$REPO"
+
+git fetch --quiet origin
+branch=$(git rev-parse --abbrev-ref HEAD)
+behind=$(git rev-list --count "HEAD..origin/$branch" 2>/dev/null || echo 0)
+
+if [[ ${1:-} == --check ]]; then
+  if ((behind > 0)); then
+    echo "Macarchy has $behind new change(s). Run: macarchy-update"
+    git log --oneline "HEAD..origin/$branch" | head -10
+  else
+    echo "Macarchy is up to date."
+  fi
+  exit 0
+fi
+
+# Never decide for you: stop if the folder has local edits or has diverged
+if [[ -n $(git status --porcelain --untracked-files=no) ]]; then
+  echo "Your Macarchy folder ($REPO) has local edits, so nothing was changed." >&2
+  echo "Keep them with 'git stash', or drop them with 'git checkout .', then run macarchy-update again." >&2
+  exit 1
+fi
+
+if ((behind > 0)); then
+  echo "Updating Macarchy ($behind new change(s))..."
+  if ! git pull --ff-only --quiet; then
+    echo "Your Macarchy folder has diverged from GitHub, so nothing was changed." >&2
+    exit 1
+  fi
+else
+  echo "Macarchy itself is already up to date; refreshing themes..."
+fi
+
+exec "$REPO/install.sh" --update

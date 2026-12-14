@@ -1,0 +1,14 @@
+#!/bin/bash
+# Coloured border on the focused window. macarchy-theme sets active_color to the
+# current theme's accent on every switch.
+# Location: ~/.config/borders/bordersrc  (must be executable)
+
+options=(
+  style=round
+  width=4.0
+  hidpi=on
+  active_color=0xff7aa2f7
+  inactive_color=0x00000000
+)
+
+borders "${options[@]}"

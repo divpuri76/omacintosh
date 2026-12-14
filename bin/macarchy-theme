@@ -1,0 +1,440 @@
+#!/usr/bin/env bash
+# macarchy-theme — Omarchy's themes on macOS (part of Macarchy)
+#
+#   macarchy-theme                 pick a theme from a menu
+#   macarchy-theme set <name>      switch theme (e.g. tokyo-night, catppuccin, gruvbox)
+#   macarchy-theme list            list themes (* = current)
+#   macarchy-theme install <url>   install a community theme from its GitHub URL
+#   macarchy-theme remove <name>   remove a community theme
+#   macarchy-theme bg              next wallpaper for the current theme
+#   macarchy-theme update          pull the latest built-in and community themes
+#   macarchy-theme restore         re-apply the current theme (runs at login)
+#   macarchy-theme current         print the current theme's name
+#
+# Theme files come straight from Omarchy (https://github.com/basecamp/omarchy),
+# downloaded to ~/.local/share/macarchy-cache. Community themes live in
+# ~/.local/share/macarchy-themes. A switch updates Ghostty, SketchyBar,
+# JankyBorders, the wallpaper and macOS light/dark mode, plus btop, Neovim
+# (LazyVim) and Rex when they're installed.
+#
+# Like Omarchy itself, only the COLOURS of a community theme are used. Files in
+# it that can run code (Neovim .lua, terminal configs) are never copied in; those
+# apps are themed from Omarchy's own templates instead.
+
+# Omarchy's colour resolver needs bash 4+. macOS ships 3.2, so re-run under
+# Homebrew's bash if needed (keep this block bash-3.2 safe).
+if [ "${BASH_VERSINFO[0]}" -lt 4 ]; then
+  for b in /opt/homebrew/bin/bash /usr/local/bin/bash; do
+    [ -x "$b" ] && exec "$b" "$0" "$@"
+  done
+  echo "macarchy-theme needs a newer bash. Run: brew install bash" >&2
+  exit 1
+fi
+
+set -euo pipefail
+export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+
+CACHE="${MACARCHY_CACHE:-$HOME/.local/share/macarchy-cache}"
+REPO="$CACHE/omarchy"
+EXTRA="${MACARCHY_THEMES:-$HOME/.local/share/macarchy-themes}"
+STATE="$HOME/.local/state/macarchy"
+CONFIG="$HOME/.config"
+RAYCAST_PICKER="$HOME/.local/share/macarchy-raycast/macarchy-theme.sh"
+# Omarchy keeps the built-in themes' wallpapers in their own project (one folder per theme)
+BACKGROUNDS="$CACHE/backgrounds"
+BACKGROUNDS_URL="https://github.com/omacom/omarchy-themes-backgrounds.git"
+mkdir -p "$STATE" "$EXTRA"
+
+# ---------- helpers ----------
+
+OMARCHY_URL="https://github.com/basecamp/omarchy.git"
+# The only parts of Omarchy this script uses: a few MB instead of the whole project.
+OMARCHY_PARTS=(themes default/themed bin)
+
+clone_parts() {
+  git clone --depth 1 --filter=blob:none --sparse --quiet "$OMARCHY_URL" "$1" &&
+    git -C "$1" sparse-checkout set "${OMARCHY_PARTS[@]}"
+}
+
+ensure_repo() {
+  if [[ ! -d $REPO/themes ]]; then
+    echo "Fetching Omarchy themes (one-off)..."
+    clone_parts "$REPO"
+  elif [[ $(git -C "$REPO" config --bool core.sparseCheckout 2>/dev/null) != true ]]; then
+    # An older full copy of Omarchy: swap it for the themes-only one. The old copy goes to the Bin.
+    echo "Switching to a themes-only copy of Omarchy (one-off)..."
+    local fresh="$REPO.new.$$"
+    rm -rf "$fresh"
+    if clone_parts "$fresh"; then
+      mv "$REPO" "$HOME/.Trash/macarchy-omarchy-full-copy-$(date +%Y%m%d-%H%M%S)" && mv "$fresh" "$REPO"
+    else
+      rm -rf "$fresh"
+      echo "Couldn't download the themes-only copy; kept the old one." >&2
+    fi
+  fi
+  ensure_backgrounds
+}
+
+# The built-in wallpapers (~80 MB, one-off). A failed download only means no new wallpaper.
+ensure_backgrounds() {
+  [[ -d $BACKGROUNDS/.git ]] && return 0
+  echo "Fetching Omarchy wallpapers (one-off)..."
+  rm -rf "$BACKGROUNDS"
+  git clone --depth 1 --quiet "$BACKGROUNDS_URL" "$BACKGROUNDS" ||
+    { rm -rf "$BACKGROUNDS"; echo "Couldn't download the wallpapers (skipped)." >&2; }
+}
+
+# Brings a downloaded copy to the latest version without its history (pulling into a
+# shallow copy can download the whole project again).
+refresh_copy() {
+  git -C "$1" fetch --depth 1 --filter=blob:none --quiet origin HEAD 2>/dev/null &&
+    git -C "$1" reset --hard --quiet FETCH_HEAD &&
+    { git -C "$1" -c gc.reflogExpire=now -c gc.reflogExpireUnreachable=now gc --prune=now --quiet 2>/dev/null || true; }
+}
+
+current_theme() { cat "$STATE/current-theme" 2>/dev/null || true; }
+
+builtin_themes() { ls -1 "$REPO/themes"; }
+extra_themes() { find "$EXTRA" -mindepth 1 -maxdepth 1 -type d -exec basename {} \; 2>/dev/null | sort; }
+themes() { { builtin_themes; extra_themes; } | sort -u; }
+
+# Built-in themes win if a community theme has the same name
+theme_path() {
+  if [[ -d $REPO/themes/$1 ]]; then echo "$REPO/themes/$1"
+  elif [[ -d $EXTRA/$1 ]]; then echo "$EXTRA/$1"
+  fi
+}
+is_extra() { [[ ! -d $REPO/themes/$1 && -d $EXTRA/$1 ]]; }
+
+# tokyo-night -> Tokyo Night
+title_case() { echo "$1" | sed 's/[-_]/ /g' | awk '{for(i=1;i<=NF;i++)$i=toupper(substr($i,1,1)) substr($i,2)}1'; }
+
+# Replace the first line matching a regex in a file, or append if none matches.
+set_line() {
+  local file="$1" pattern="$2" line="$3" tmp
+  touch "$file"
+  tmp=$(mktemp)
+  awk -v pat="$pattern" -v line="$line" '
+    !done && $0 ~ pat { print line; done = 1; next }
+    { print }
+    END { if (!done) print line }
+  ' "$file" >"$tmp"
+  cat "$tmp" >"$file"
+  rm -f "$tmp"
+}
+
+# Look up one resolved colour
+color() { awk -F'\t' -v k="$1" '$1 == k { print $2; exit }' <<<"$COLORS"; }
+
+# Render an Omarchy template ({{ key }} / {{ key_strip }}) to a file
+render() {
+  local tpl="$1" out="$2"
+  mkdir -p "$(dirname "$out")"
+  sed -f "$SED_SCRIPT" "$tpl" >"$out"
+}
+
+build_sed_script() {
+  SED_SCRIPT=$(mktemp)
+  while IFS=$'\t' read -r key value; do
+    [[ -n $key ]] || continue
+    printf 's|{{ %s }}|%s|g\n' "$key" "$value"
+    printf 's|{{ %s_strip }}|%s|g\n' "$key" "${value#\#}"
+  done <<<"$COLORS" >"$SED_SCRIPT"
+}
+
+hex8() { local h="${1#\#}"; echo "0xff${h:0:6}"; }
+
+# Keep the Raycast theme picker's dropdown in step with installed themes
+update_raycast_picker() {
+  [[ -f $RAYCAST_PICKER ]] || return 0
+  local data="" t title tmp
+  for t in $(themes); do
+    title=$(title_case "$t")
+    is_extra "$t" && title="$title (community)"
+    data+="{\"title\":\"$title\",\"value\":\"$t\"},"
+  done
+  data="${data%,}"
+  tmp=$(mktemp)
+  awk -v line="# @raycast.argument1 { \"type\": \"dropdown\", \"placeholder\": \"Theme\", \"data\": [$data] }" '
+    /^# @raycast\.argument1 / { print line; next } { print }
+  ' "$RAYCAST_PICKER" >"$tmp"
+  cat "$tmp" >"$RAYCAST_PICKER"
+  rm -f "$tmp"
+}
+
+# ---------- per-app appliers ----------
+
+apply_ghostty() {
+  render "$REPO/default/themed/ghostty.conf.tpl" "$CONFIG/ghostty/themes/macarchy"
+  set_line "$CONFIG/ghostty/config" '^theme *=' 'theme = macarchy'
+  # Ask every running Ghostty to reload. A window that's covered or on another
+  # workspace catches up when it next comes into view (AeroSpace sends the same
+  # signal on every workspace change), or press ⌘⇧, in Ghostty.
+  pkill -USR2 -x ghostty 2>/dev/null || true
+}
+
+# Rex (Superlogical's terminal) imports Ghostty theme files. Importing the same
+# file name replaces the previous "macarchy" theme and selects it. Needs Rex open
+# with Settings > Rex Server > Remote Control on; otherwise this does nothing.
+apply_rex() {
+  local rex_bin
+  rex_bin=$(command -v rex 2>/dev/null || true)
+  [[ -n $rex_bin ]] || rex_bin="/Applications/Rex Beta.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex"
+  [[ -x $rex_bin ]] || return 0
+  "$rex_bin" "do" client.theme.import path="$CONFIG/ghostty/themes/macarchy" >/dev/null 2>&1 || true
+}
+
+apply_btop() {
+  render "$REPO/default/themed/btop.theme.tpl" "$CONFIG/btop/themes/macarchy.theme"
+  set_line "$CONFIG/btop/btop.conf" '^color_theme *=' 'color_theme = "macarchy"'
+}
+
+apply_neovim() {
+  [[ -d $CONFIG/nvim/lua ]] || return 0 # only if LazyVim (or similar) is set up
+  mkdir -p "$CONFIG/nvim/lua/plugins"
+  # A built-in theme's own neovim.lua is trusted (it ships with Omarchy).
+  # A community theme's .lua is code, so use Omarchy's template instead.
+  if ! is_extra "$THEME" && [[ -f $THEME_DIR/neovim.lua ]]; then
+    cp "$THEME_DIR/neovim.lua" "$CONFIG/nvim/lua/plugins/macarchy-theme.lua"
+  else
+    render "$REPO/default/themed/neovim.lua.tpl" "$CONFIG/nvim/lua/plugins/macarchy-theme.lua"
+  fi
+}
+
+apply_sketchybar() {
+  mkdir -p "$CONFIG/sketchybar"
+  cat >"$CONFIG/sketchybar/colors.sh" <<EOF
+# Generated by macarchy-theme ($THEME)
+BG=$(hex8 "$(color background)")
+FG=$(hex8 "$(color foreground)")
+ACCENT=$(hex8 "$(color accent)")
+MUTED=$(hex8 "$(color muted)")
+EOF
+  command -v sketchybar >/dev/null && sketchybar --reload >/dev/null 2>&1 || true
+}
+
+apply_borders() {
+  local active
+  active=$(hex8 "$(color accent)")
+  if [[ -f $CONFIG/borders/bordersrc ]]; then
+    set_line "$CONFIG/borders/bordersrc" '^ *active_color=' "  active_color=$active"
+  fi
+  # A running JankyBorders picks up new settings when called again
+  if pgrep -xq borders 2>/dev/null; then
+    borders active_color="$active" >/dev/null 2>&1 &
+  fi
+}
+
+apply_appearance() {
+  local dark=true
+  [[ $(color mode) == light ]] && dark=false
+  osascript -e "tell application \"System Events\" to tell appearance preferences to set dark mode to $dark" >/dev/null 2>&1 || true
+}
+
+set_wallpaper() {
+  local index="${1:-0}" files src name out dir
+  files=()
+  # The theme's own wallpapers, else the built-in ones from Omarchy's wallpaper project
+  for dir in "$THEME_DIR/backgrounds" "$BACKGROUNDS/$THEME"; do
+    while IFS= read -r f; do
+      case "${f,,}" in *.jpg|*.jpeg|*.png|*.webp|*.heic) files+=("$f") ;; esac
+    done < <(ls -1 "$dir" 2>/dev/null | sort)
+    ((${#files[@]} > 0)) && break
+  done
+  if ((${#files[@]} == 0)); then
+    echo "($THEME has no wallpapers, so the wallpaper stays as it is.)"
+    return 0
+  fi
+
+  index=$((index % ${#files[@]}))
+  src="$dir/${files[$index]}"
+  name="${files[$index]%.*}"
+  out="$STATE/wallpapers/$THEME/$name.jpg"
+
+  # Convert webp/png to jpg once, so macOS is happy with any format
+  if [[ ! -f $out ]]; then
+    mkdir -p "$(dirname "$out")"
+    sips -s format jpeg "$src" --out "$out" >/dev/null 2>&1 || cp "$src" "$out"
+  fi
+
+  osascript -e "tell application \"System Events\" to tell every desktop to set picture to POSIX file \"$out\"" >/dev/null 2>&1 || true
+  echo "$index" >"$STATE/wallpaper-index"
+}
+
+
+# ---------- commands ----------
+
+load_theme() {
+  THEME="$1"
+  THEME_DIR=$(theme_path "$THEME")
+  if [[ -z $THEME_DIR ]]; then
+    echo "No theme called '$THEME'. Try: macarchy-theme list" >&2
+    exit 1
+  fi
+
+  local colors_file="$THEME_DIR/colors.toml"
+  if [[ ! -f $colors_file ]]; then
+    # Older community themes have no colors.toml: build one from alacritty.toml,
+    # using Omarchy's own converter, in a scratch folder (theme stays untouched)
+    local scratch="$STATE/colors/$THEME"
+    rm -rf "$scratch" && mkdir -p "$scratch"
+    [[ -f $THEME_DIR/alacritty.toml ]] && cp "$THEME_DIR/alacritty.toml" "$scratch/"
+    bash "$REPO/bin/omarchy-theme-colors-from-alacritty" "$scratch" >/dev/null 2>&1 || true
+    colors_file="$scratch/colors.toml"
+    if [[ ! -f $colors_file ]]; then
+      echo "'$THEME' has no colours this Mac setup can read (no colors.toml or alacritty.toml)." >&2
+      exit 1
+    fi
+  fi
+
+  COLORS=$(bash "$REPO/bin/omarchy-theme-color" --file "$colors_file" --all)
+  build_sed_script
+}
+
+cmd_set() {
+  local wall_index="${2:-0}"
+  ensure_repo
+  load_theme "$1"
+  apply_ghostty
+  apply_rex
+  apply_btop
+  apply_neovim
+  apply_sketchybar
+  apply_borders
+  apply_appearance
+  set_wallpaper "$wall_index"
+  echo "$THEME" >"$STATE/current-theme"
+  rm -f "$SED_SCRIPT"
+  echo "Theme set: $THEME"
+}
+
+cmd_install() {
+  local url="$1" path_part name dest
+  ensure_repo
+
+  # Only plain https URLs: no git options, ssh or transport helpers
+  if [[ ! $url =~ ^https://[A-Za-z0-9.-]+/[^[:space:]]+$ ]]; then
+    echo "Please use the theme's https:// GitHub URL, e.g. https://github.com/someone/omarchy-blue-theme" >&2
+    exit 1
+  fi
+
+  # Same naming as Omarchy: omarchy-blue-theme -> blue
+  path_part="${url%/}"
+  name=$(basename -- "$path_part" .git | sed -E 's/^omarchy-//; s/-theme$//' | tr '[:upper:]' '[:lower:]')
+  if ! (LC_ALL=C; [[ $name =~ ^[a-z0-9_][a-z0-9._+-]*$ ]]); then
+    echo "'$url' doesn't give a usable theme name." >&2
+    exit 1
+  fi
+  if [[ -d $REPO/themes/$name ]]; then
+    echo "'$name' is already a built-in theme. Use: macarchy-theme set $name" >&2
+    exit 1
+  fi
+
+  dest="$EXTRA/$name"
+  rm -rf "$dest"
+  echo "Installing $name..."
+  if ! git clone --depth 1 --quiet -- "$url" "$dest"; then
+    echo "Couldn't download that theme. Check the URL." >&2
+    rm -rf "$dest"
+    exit 1
+  fi
+
+  update_raycast_picker
+  cmd_set "$name"
+}
+
+cmd_remove() {
+  local name="$1"
+  if [[ -z $name || $name == .* || $name == */* || ! -d $EXTRA/$name ]]; then
+    if [[ -n $name && -d $REPO/themes/$name ]]; then
+      echo "'$name' comes with Omarchy and can't be removed." >&2
+    else
+      echo "No community theme called '$name'. Try: macarchy-theme list" >&2
+    fi
+    exit 1
+  fi
+  rm -rf "${EXTRA:?}/$name" "$STATE/colors/$name" "$STATE/wallpapers/$name"
+  update_raycast_picker
+  echo "Removed $name."
+  if [[ $(current_theme) == "$name" ]]; then
+    echo "It was your current theme, so switching to Tokyo Night."
+    cmd_set tokyo-night
+  fi
+}
+
+cmd_restore() {
+  local t i
+  t=$(current_theme)
+  [[ -n $t ]] || exit 0
+  i=$(cat "$STATE/wallpaper-index" 2>/dev/null || echo 0)
+  cmd_set "$t" "$i"
+}
+
+cmd_bg() {
+  ensure_repo
+  local t i
+  t=$(current_theme)
+  [[ -n $t ]] || { echo "Set a theme first: macarchy-theme set tokyo-night" >&2; exit 1; }
+  THEME="$t"
+  THEME_DIR=$(theme_path "$THEME")
+  i=$(cat "$STATE/wallpaper-index" 2>/dev/null || echo 0)
+  set_wallpaper $((i + 1))
+  echo "Next wallpaper for $THEME"
+}
+
+cmd_list() {
+  ensure_repo
+  local cur t mark
+  cur=$(current_theme)
+  for t in $(themes); do
+    mark=" "
+    [[ $t == "$cur" ]] && mark="*"
+    if is_extra "$t"; then echo "$mark $t  (community)"; else echo "$mark $t"; fi
+  done
+}
+
+cmd_pick() {
+  ensure_repo
+  local t cur
+  cur=$(current_theme)
+  if command -v fzf >/dev/null 2>&1; then
+    # Type to filter, arrows to move, Return to apply, Esc to cancel
+    t=$(themes | fzf --prompt="Theme › " --height=100% --reverse --no-info \
+                     --header="Current: ${cur:-none}" --query="" || true)
+    [[ -n $t ]] && cmd_set "$t"
+    return 0
+  fi
+  PS3="Theme number (Ctrl-C to cancel): "
+  select t in $(themes); do
+    [[ -n ${t:-} ]] && { cmd_set "$t"; break; }
+  done
+}
+
+cmd_update() {
+  ensure_repo
+  local t
+  if refresh_copy "$REPO"; then echo "Built-in themes updated."; else echo "Couldn't update the built-in themes (skipped)."; fi
+  if [[ -d $BACKGROUNDS/.git ]]; then
+    refresh_copy "$BACKGROUNDS" && echo "Wallpapers updated." || echo "Couldn't update the wallpapers (skipped)."
+  fi
+  for t in $(extra_themes); do
+    refresh_copy "$EXTRA/$t" 2>/dev/null && echo "Updated $t" || echo "Couldn't update $t (skipped)"
+  done
+  update_raycast_picker
+  t=$(current_theme)
+  if [[ -n $t ]]; then cmd_set "$t"; fi
+}
+
+case "${1:-}" in
+  set) [[ -n ${2:-} ]] || { echo "Usage: macarchy-theme set <name>" >&2; exit 1; }; cmd_set "$2" ;;
+  install) [[ -n ${2:-} ]] || { echo "Usage: macarchy-theme install <github-url>" >&2; exit 1; }; cmd_install "$2" ;;
+  remove) [[ -n ${2:-} ]] || { echo "Usage: macarchy-theme remove <name>" >&2; exit 1; }; cmd_remove "$2" ;;
+  list) cmd_list ;;
+  bg) cmd_bg ;;
+  update) cmd_update ;;
+  current) current_theme ;;
+  restore) cmd_restore ;;
+  refresh-integrations) ensure_repo; update_raycast_picker ;;
+  "") cmd_pick ;;
+  *) sed -n '2,12p' "$0" | sed 's/^# \{0,1\}//' ;;
+esac
